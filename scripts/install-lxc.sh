@@ -48,7 +48,8 @@ if ! command -v bun >/dev/null 2>&1; then
   export PATH="$HOME/.bun/bin:$PATH"
 fi
 
-if ! command -v boat >/dev/null 2>&1 && [ ! -x "$HOME/.ascii/bin/boat" ]; then
+# INSTALL_BOAT_CLI=0 skips the Boat CLI on hosts that only run HTTP providers (daytona, instabox, celesto, boat-api)
+if [ "${INSTALL_BOAT_CLI:-1}" != "0" ] && ! command -v boat >/dev/null 2>&1 && [ ! -x "$HOME/.ascii/bin/boat" ]; then
   echo "==> Installing Boat CLI"
   curl -fsSL https://boat.dev/install | sh
 fi
@@ -96,7 +97,11 @@ sudo systemctl enable "${SERVICE_NAME}.service"
 
 echo ""
 echo "Next steps:"
-echo "  1. Sign in to Boat once:   boat onboard"
+if [ "${INSTALL_BOAT_CLI:-1}" != "0" ]; then
+  echo "  1. Sign in to Boat once:   boat onboard"
+else
+  echo "  1. Put provider API keys (e.g. DAYTONA_API_KEY) in $APP_DIR/.env (mode 600); Bun loads it at start"
+fi
 echo "  2. Edit config:            $APP_DIR/sentinel.yaml"
 echo "  3. Configure cloudflared:  *.boat.<domain> -> http://127.0.0.1:8080"
 echo "  4. Start sentinel:         sudo systemctl start ${SERVICE_NAME}"

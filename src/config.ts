@@ -344,6 +344,8 @@ export interface ProjectConfig {
   /** Per-repo runaway-command auto-kill override; `false` disables the default-enabled safety net. */
   autoKillRunaway?: AutoKillRunawayConfig | false;
   bakeHourUtc?: number;
+  /** Seconds a project bake's `bakeCmd` may run (default 900). */
+  bakeTimeoutSecs?: number;
   /**
    * Hub chats (default true): a new chat VM moves `workdir` to the remote's default branch before
    * T3 starts, discarding what the snapshot's bake left. Resumed VMs are never touched.
@@ -360,6 +362,11 @@ export interface InjectFileConfig {
   to: string;
   /** Optional chmod octal mode (default "600"). */
   mode?: string;
+  /**
+   * Also place this file in project bake VMs while `bakeCmd` runs (e.g. git credentials to clone a private
+   * repo), and delete it before the snapshot is saved. Default false: bakes never see injectFiles.
+   */
+  bake?: boolean;
 }
 
 export interface LlmProxyConfig {
@@ -473,6 +480,32 @@ export type SandboxProviderConfig =
       user?: string;
       /** Extra Sentinel size name -> Celesto `size_id` mappings (defaults: default->standard, medium/large->large). */
       sizeMap?: Record<string, string>;
+    }
+  | {
+      /** Daytona (daytona.io) sandboxes over the REST API, with stop/start and sandbox snapshots. */
+      type: "daytona";
+      /** Resolved API key (`provider.apiKey`, else env `DAYTONA_API_KEY`); empty when neither is set. */
+      apiKey: string;
+      /** Control-plane URL (default `https://app.daytona.io/api`). */
+      baseUrl?: string;
+      /** Daytona region (`us`, `eu`); default: the organization's default. */
+      target?: string;
+      /** Daytona snapshot brand-new sandboxes (base bakes) start from (default `daytona-large`). */
+      sourceSnapshot?: string;
+      /** Account T3 and every exec run as (default "user", home `/home/user`). */
+      user?: string;
+      /** Prefix of the Daytona snapshots this Sentinel owns (default "t3s-"). */
+      snapshotPrefix?: string;
+      /** Value of the `t3-sentinel` label on every sandbox this Sentinel creates (default "1"). */
+      label?: string;
+      /** Base sandbox resources (GiB); every chat inherits them through the snapshots. Default 4 vCPU / 8 / 10. */
+      baseResources?: { cpu: number; memory: number; disk: number };
+      /** Image base bakes build when `baseResources` is set (default `daytonaio/sandbox:0.9.0`). */
+      sourceImage?: string;
+      /** Minutes before Daytona archives a stopped sandbox to cold storage (default Daytona's 7 days). */
+      autoArchiveMinutes?: number;
+      /** Safety net: Daytona stops a chat sandbox after this many minutes without a heartbeat from Sentinel (0/unset: off). */
+      autoStopMinutes?: number;
     }
   | {
       /** InstaBox (instabox.sh) machines over the REST API, with suspend/resume and snapshots. */
@@ -874,7 +907,7 @@ export function parseProviderConfig(rawProvider: unknown, pathPrefix = "provider
     throw new Error(`Config "${pathPrefix}" must be an object`);
   }
   const raw = rawProvider as Record<string, unknown>;
-  const validTypes = ["boat", "boat-api", "instabox", "celesto", "sandbox-sdk"] as const;
+  const validTypes = ["boat", "boat-api", "instabox", "celesto", "daytona", "sandbox-sdk"] as const;
   if (raw.type !== undefined && !validTypes.includes(raw.type as (typeof validTypes)[number])) {
     throw new Error(
       `Config invalid: ${pathPrefix}.type ${JSON.stringify(raw.type)} is not a supported sandbox provider. Valid provider types: ${validTypes.join(", ")}`,
@@ -906,6 +939,50 @@ export function parseProviderConfig(rawProvider: unknown, pathPrefix = "provider
       ...(typeof raw.templateId === "string" && raw.templateId.trim() ? { templateId: raw.templateId.trim() } : {}),
       ...(typeof raw.user === "string" && raw.user.trim() ? { user: raw.user.trim() } : {}),
       ...(sizeMap ? { sizeMap } : {}),
+    };
+  }
+  if (raw.type === "daytona") {
+    const str = (v: unknown) => (typeof v === "string" && v.trim() ? v.trim() : undefined);
+    const configured = str(raw.apiKey) ?? "";
+    // An unset `${VAR}` placeholder stays literal after expansion: treat it as missing. May stay empty:
+    // CLI commands that only call the daemon need no key; `serve` and the first API call fail clearly.
+    const apiKey = configured && !/^\$\{[A-Z0-9_]+\}$/.test(configured) ? configured : (process.env.DAYTONA_API_KEY ?? "").trim();
+    let baseResources: { cpu: number; memory: number; disk: number } | undefined;
+    if (raw.baseResources !== undefined) {
+      const spec = (raw.baseResources ?? {}) as Record<string, unknown>;
+      const ok = ["cpu", "memory", "disk"].every((k) => typeof spec[k] === "number" && Number.isInteger(spec[k]) && (spec[k] as number) > 0);
+      if (!ok) throw new Error(`Config invalid: ${pathPrefix}.baseResources must be { cpu, memory, disk } with positive integers (GiB)`);
+      baseResources = { cpu: spec.cpu as number, memory: spec.memory as number, disk: spec.disk as number };
+    }
+    let autoArchiveMinutes: number | undefined;
+    if (raw.autoArchiveMinutes !== undefined) {
+      const n = Number(raw.autoArchiveMinutes);
+      if (!Number.isInteger(n) || n < 0) throw new Error(`Config invalid: ${pathPrefix}.autoArchiveMinutes must be a whole number of minutes`);
+      autoArchiveMinutes = n;
+    }
+    let autoStopMinutes: number | undefined;
+    if (raw.autoStopMinutes !== undefined) {
+      const n = Number(raw.autoStopMinutes);
+      if (!Number.isInteger(n) || n < 0) throw new Error(`Config invalid: ${pathPrefix}.autoStopMinutes must be a whole number of minutes (0 disables)`);
+      autoStopMinutes = n;
+    }
+    const baseUrl = str(raw.baseUrl);
+    if (baseUrl && !/^https:\/\//.test(baseUrl) && !/^http:\/\/(localhost|127\.0\.0\.1)[:/]/.test(baseUrl)) {
+      throw new Error(`Config invalid: ${pathPrefix}.baseUrl must use https:// for the daytona provider`);
+    }
+    return {
+      type: "daytona",
+      apiKey,
+      ...(baseUrl ? { baseUrl } : {}),
+      ...(str(raw.target) ? { target: str(raw.target) } : {}),
+      ...(str(raw.sourceSnapshot) ? { sourceSnapshot: str(raw.sourceSnapshot) } : {}),
+      ...(str(raw.user) ? { user: str(raw.user) } : {}),
+      ...(str(raw.snapshotPrefix) ? { snapshotPrefix: str(raw.snapshotPrefix) } : {}),
+      ...(str(raw.label) ? { label: str(raw.label) } : {}),
+      ...(baseResources ? { baseResources } : {}),
+      ...(str(raw.sourceImage) ? { sourceImage: str(raw.sourceImage) } : {}),
+      ...(autoArchiveMinutes !== undefined ? { autoArchiveMinutes } : {}),
+      ...(autoStopMinutes !== undefined ? { autoStopMinutes } : {}),
     };
   }
   if (raw.type === "instabox") {
@@ -1175,7 +1252,10 @@ function parseInjectFiles(val: unknown, pathPrefix: string): InjectFileConfig[] 
   if (!Array.isArray(val)) throw new Error(`Config "${pathPrefix}" must be an array`);
   return val.map((entry, i) => {
     const raw = configObject(entry, `${pathPrefix}[${i}]`);
-    rejectUnknownConfigKeys(raw, ["from", "to", "mode"], `${pathPrefix}[${i}]`);
+    rejectUnknownConfigKeys(raw, ["from", "to", "mode", "bake"], `${pathPrefix}[${i}]`);
+    if (raw.bake !== undefined && typeof raw.bake !== "boolean") {
+      throw new Error(`Config "${pathPrefix}[${i}].bake" must be true or false`);
+    }
     const fromInput = requireString(raw.from, `${pathPrefix}[${i}].from`);
     const to = requireString(raw.to, `${pathPrefix}[${i}].to`);
     const from = resolve(expandLocalHome(fromInput));
@@ -1189,7 +1269,7 @@ function parseInjectFiles(val: unknown, pathPrefix: string): InjectFileConfig[] 
     if (typeof mode !== "string" || !/^[0-7]{3,4}$/.test(mode)) {
       throw new Error(`Config "${pathPrefix}[${i}].mode" must be an octal permission string such as "600"`);
     }
-    return { from, to, mode };
+    return { from, to, mode, ...(raw.bake === true ? { bake: true } : {}) };
   });
 }
 
@@ -1980,6 +2060,12 @@ export function loadConfig(configPath = process.env.SENTINEL_CONFIG ?? "./sentin
     }
     if (proj.syncToRemoteOnStart !== undefined && typeof proj.syncToRemoteOnStart !== "boolean") {
       throw new Error(`Project "${key}": \`syncToRemoteOnStart\` must be true or false`);
+    }
+    if (
+      proj.bakeTimeoutSecs !== undefined &&
+      (typeof proj.bakeTimeoutSecs !== "number" || !Number.isInteger(proj.bakeTimeoutSecs) || proj.bakeTimeoutSecs < 60 || proj.bakeTimeoutSecs > 14_400)
+    ) {
+      throw new Error(`Project "${key}": \`bakeTimeoutSecs\` must be a whole number of seconds from 60 to 14400`);
     }
     if (proj.boatEnvironment !== undefined) {
       if (typeof proj.boatEnvironment !== "string" || !BOAT_ENVIRONMENT_NAME_RE.test(proj.boatEnvironment)) {

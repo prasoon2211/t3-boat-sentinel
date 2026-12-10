@@ -525,6 +525,55 @@ describe("watchdog heartbeat with health", () => {
 });
 
 describe.skipIf(process.platform !== "linux")("watchdog reads the real /proc (Linux)", () => {
+  test("in a container with a cgroup CPU quota, CPU, memory, load, OOM kills and IO pressure come from the cgroup", async () => {
+    const files: Record<string, string> = {
+      "/sys/fs/cgroup/cpu.max": "400000 100000\n",
+      "/sys/fs/cgroup/cpu.stat": "usage_usec 5000000\nuser_usec 4000000\n",
+      "/sys/fs/cgroup/memory.max": "8589934592\n",
+      "/sys/fs/cgroup/memory.current": "3221225472\n",
+      "/sys/fs/cgroup/memory.stat": "anon 1073741824\ninactive_file 1073741824\n",
+      "/sys/fs/cgroup/memory.events": "low 0\nhigh 0\nmax 0\noom 1\noom_kill 2\n",
+      "/sys/fs/cgroup/io.pressure": "some avg10=1.50 avg60=0.50 avg300=0.25 total=10\nfull avg10=0.00 avg60=0.00 avg300=0.00 total=0\n",
+      // The host: what /proc shows inside a Daytona sandbox
+      "/proc/meminfo": "MemTotal:       791000000 kB\nMemAvailable:   100000000 kB\n",
+      "/proc/loadavg": "30.72 25.06 24.23 16/34747 4017\n",
+      "/proc/vmstat": "oom_kill 999\n",
+      "/proc/pressure/io": "some avg10=95.00 avg60=90.00 avg300=85.00 total=1\n",
+    };
+    const readFileSync = (path: string) => {
+      if (!(path in files)) throw Object.assign(new Error(`ENOENT ${path}`), { code: "ENOENT" });
+      return files[path]!;
+    };
+    const fns = loadWatchdogDeclarations<{
+      readCgroupCpuQuota: () => number | null;
+      readCpu: () => { busy: number; total: number };
+      readMemInfo: () => { totalKb: number; availableKb: number } | null;
+      readLoadAvg: () => number | null;
+      readOomKill: () => number | null;
+      readVmFacts: () => Promise<Record<string, unknown>>;
+    }>(["readCgroupCpuQuota", "readCgroupNumber", "readCgroupKey", "readCpu", "readMemInfo", "readLoadAvg", "readOomKill", "parsePressure", "readVmFacts"], {
+      readFileSync,
+      readFile: async (path: string) => readFileSync(path),
+      existsSync: (path: string) => path in files,
+      CGROUP_DIR: "/sys/fs/cgroup",
+      USE_CGROUP: true,
+      CPU_COUNT: 4,
+      cpuLoad: 1.25,
+    });
+    expect(fns.readCgroupCpuQuota()).toBe(4);
+    const cpu = fns.readCpu();
+    expect(cpu.busy).toBe(5_000_000);
+    expect(cpu.total).toBeGreaterThan(0);
+    // 8 GiB limit, 3 GiB charged of which 1 GiB is reclaimable page cache: 6 GiB available
+    expect(fns.readMemInfo()).toEqual({ totalKb: 8 * 1024 * 1024, availableKb: 6 * 1024 * 1024 });
+    expect(fns.readLoadAvg()).toBe(1.25);
+    expect(fns.readOomKill()).toBe(2);
+    const vm = await fns.readVmFacts();
+    expect(vm.cpus).toBe(4);
+    expect(vm.memAvailPct).toBe(75);
+    expect(JSON.stringify(vm)).not.toContain("95");
+  });
+
   test("finds this test process with its cwd, and VM facts", async () => {
     const fns = loadWatchdogDeclarations<{
       readProcs: () => Promise<{ uptimeSecs: number; procs: Proc[] }>;
@@ -535,7 +584,11 @@ describe.skipIf(process.platform !== "linux")("watchdog reads the real /proc (Li
       readdir,
       readlink,
       readFileSync: (await import("node:fs")).readFileSync,
+      existsSync: (await import("node:fs")).existsSync,
       CPU_COUNT: 2,
+      USE_CGROUP: false,
+      CGROUP_DIR: "/sys/fs/cgroup",
+      cpuLoad: 0,
     });
     const { uptimeSecs, procs } = await fns.readProcs();
     expect(uptimeSecs).toBeGreaterThan(0);

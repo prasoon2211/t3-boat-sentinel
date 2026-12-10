@@ -103,6 +103,14 @@ export interface SandboxProvider {
 
   /** Present when `capabilities.has("snapshots")`. */
   saveSnapshot?(id: string, name: string): Promise<void>;
+
+  /**
+   * Optional provider-side safety net, renewed on every watchdog heartbeat Sentinel receives from the sandbox.
+   * A provider that implements it arms its own inactivity timer (e.g. Daytona auto-stop) and treats each call as
+   * activity: while Sentinel and the watchdog are alive the timer never fires (Sentinel decides when to sleep), and
+   * if Sentinel goes away the provider stops the sandbox once the lease runs out. Best-effort: callers ignore errors.
+   */
+  renewLease?(id: string): Promise<void>;
   /** Present when `capabilities.has("snapshots")`. */
   listSnapshots?(): Promise<string[]>;
 }

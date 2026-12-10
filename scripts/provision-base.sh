@@ -206,6 +206,7 @@ while true; do
   (
     if [ -f "$HOME/.klav-forward/env.systemd" ]; then set -a; . "$HOME/.klav-forward/env.systemd"; set +a; fi
     if [ -f "$HOME/.t3-sentinel/preview.env" ]; then set -a; . "$HOME/.t3-sentinel/preview.env"; set +a; fi
+    if [ -f "$HOME/.t3-sentinel/t3.env" ]; then set -a; . "$HOME/.t3-sentinel/t3.env"; set +a; fi
     exec 9>&- "${cmd[@]}"
   ) >>"$log" 2>&1 </dev/null &
   child=$!
@@ -839,7 +840,7 @@ if [ "$BAKE_CLEAN" = "1" ]; then
       "$userdata_dir/environment-id" "$userdata_dir/settings.json" "$userdata_dir/keybindings.json" \
       "$userdata_dir/logs" "$userdata_dir/worktrees" "$userdata_dir/attachments" "$userdata_dir/auth" \
       "$userdata_dir/browser-profiles" "$userdata_dir/preview-downloads" \
-      "$sentinel_dir/watchdog.json" "$sentinel_dir/boot-secrets.json" "$sentinel_dir/t3-settings.json" "$sentinel_dir/mcp-servers.json" "$sentinel_dir/saw-thread" "$sentinel_dir/browser-setup.log" "$sentinel_dir/preview.env" \
+      "$sentinel_dir/watchdog.json" "$sentinel_dir/boot-secrets.json" "$sentinel_dir/t3.env" "$sentinel_dir/t3-settings.json" "$sentinel_dir/mcp-servers.json" "$sentinel_dir/saw-thread" "$sentinel_dir/browser-setup.log" "$sentinel_dir/preview.env" \
       "$HOME/.klav-forward" "$units/t3code.service.d/klav-env.conf" "$units/t3code.service.d/preview-env.conf" "$units/t3code.service.d/bash-env.conf" \
       "$HOME/.ci-cache.env" "$HOME/.ci-cache.env.lock" "$HOME/.ci-cache.env.hook-backoff" "$HOME/.ci-cache/hook.log" \
       "$sentinel_dir/provider-sessions" \
@@ -1252,6 +1253,20 @@ if [ -f "$HOME/.klav-forward/env.systemd" ]; then
     printf '[Service]\nEnvironmentFile=-%%h/.klav-forward/env.systemd\n' > "$units/t3code.service.d/klav-env.conf"
   fi
   restart_t3=1
+fi
+
+# Optional environment for T3 itself and the agents it starts (e.g. CLAUDE_CODE_OAUTH_TOKEN), placed by sentinel's
+# `injectFiles` at ~/.t3-sentinel/t3.env before this script runs. Supervisor loops source it before each start; on
+# systemd hosts a drop-in reads it (a missing file is ignored). Bakes never carry it: BAKE_CLEAN deletes it.
+if [ "$supervisor_mode" != "1" ]; then
+  t3_env_dropin="$units/t3code.service.d/t3-env.conf"
+  new_t3_env_dropin="[Service]
+EnvironmentFile=-%h/.t3-sentinel/t3.env"
+  if [ ! -f "$t3_env_dropin" ] || [ "$(cat "$t3_env_dropin" 2>/dev/null || true)" != "$new_t3_env_dropin" ]; then
+    mkdir -p "$units/t3code.service.d"
+    printf '%s\n' "$new_t3_env_dropin" > "$t3_env_dropin"
+    restart_t3=1
+  fi
 fi
 
 # Optional per-project BASH_ENV: every non-interactive bash started under T3 sources this file.

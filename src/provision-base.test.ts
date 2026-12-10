@@ -595,6 +595,9 @@ print(json.dumps({"stdout": proc.stdout.decode(), "stderr": proc.stderr.decode()
     expect(nonInteractive.exitCode).toBe(0);
     expect(nonInteractive.stdout).toBe("loaded");
 
+    // Ubuntu's /etc/bash.bashrc prints a "To run a command as administrator" hint to stdout in interactive shells
+    // of sudo-group users whose $HOME lacks ~/.sudo_as_admin_successful or ~/.hushlogin (true of this fake home)
+    writeFileSync(join(home, ".hushlogin"), "");
     const interactiveShell = bashWithSocketInput(home, bashEnv, true);
     expect(interactiveShell.exitCode).toBe(0);
     expect(interactiveShell.stdout).toBe("missing");

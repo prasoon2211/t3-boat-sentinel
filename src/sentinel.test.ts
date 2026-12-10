@@ -961,6 +961,73 @@ describe("LifecycleManager hardening", () => {
     expect(boat.savedSnapshots.filter((snap) => snap.name === "env-my-app")).toHaveLength(1);
   });
 
+  test("bake-time injectFiles exist only while bakeCmd runs; a shared snapshot is recorded for every project using it", async () => {
+    const config = makeTestConfig();
+    const dir = mkdtempSync(join(tmpdir(), "t3s-bake-inject-"));
+    tempDirs.push(dir);
+    const ghHosts = join(dir, "hosts.yml");
+    const other = join(dir, "other.json");
+    writeFileSync(ghHosts, "github.com:\n  oauth_token: gho_test\n");
+    writeFileSync(other, "{}");
+    config.boat.injectFiles = [
+      { from: ghHosts, to: "~/.config/gh/hosts.yml", mode: "600", bake: true },
+      { from: other, to: "~/.config/tool/other.json", mode: "600" },
+    ];
+    config.projects["my-sibling"] = { snapshot: "env-my-app", workdir: "/home/user/my-sibling" };
+    const state = new StateStore(config.stateDir, config);
+    const boat = new MockBoat();
+    const lifecycle = new LifecycleManager(config, state, boat);
+
+    await lifecycle.bake("base");
+    expect(boat.uploads.some((u) => u.remote === "~/.config/gh/hosts.yml")).toBe(false);
+
+    await lifecycle.bake("my-app");
+    const bakeId = boat.savedSnapshots.find((snap) => snap.name === "env-my-app")!.id;
+    const bakeUploads = boat.uploads.filter((u) => u.id === bakeId).map((u) => u.remote);
+    expect(bakeUploads).toContain("~/.config/gh/hosts.yml");
+    expect(bakeUploads).not.toContain("~/.config/tool/other.json");
+    const chmodIndex = boat.execScripts.indexOf("chmod 600 ~/.config/gh/hosts.yml");
+    const bakeCmdIndex = boat.execScripts.indexOf(config.projects["my-app"]!.bakeCmd!);
+    const removeIndex = boat.execScripts.findIndex((script) => script.startsWith(`rm -f "$HOME"/'.config/gh/hosts.yml'`));
+    const snapshotScriptIndex = boat.execScripts.reduce((latest, script, index) => (script.includes("BAKE_CLEAN=1") ? index : latest), -1);
+    expect(chmodIndex).toBeGreaterThanOrEqual(0);
+    expect(bakeCmdIndex).toBeGreaterThan(chmodIndex);
+    expect(removeIndex).toBeGreaterThan(bakeCmdIndex);
+    expect(snapshotScriptIndex).toBeGreaterThan(removeIndex);
+
+    const own = state.getBake("my-app")!;
+    expect(own.snapshot).toBe("env-my-app");
+    expect(state.getBake("my-sibling")).toEqual(own);
+
+    // A failing bakeCmd still removes the file before the temp VM is deleted, and saves nothing
+    boat.execHook = (_id, script) =>
+      script === config.projects["my-app"]!.bakeCmd ? Promise.resolve({ exitCode: 1, stdout: "", stderr: "bake exploded" }) : undefined;
+    const removalsBefore = boat.execScripts.filter((script) => script.startsWith(`rm -f "$HOME"/'.config/gh/hosts.yml'`)).length;
+    await expect(lifecycle.bake("my-app")).rejects.toThrow("bake exploded");
+    expect(boat.execScripts.filter((script) => script.startsWith(`rm -f "$HOME"/'.config/gh/hosts.yml'`))).toHaveLength(removalsBefore + 1);
+    expect(boat.savedSnapshots.filter((snap) => snap.name === "env-my-app")).toHaveLength(1);
+  });
+
+  test("injectFiles bake flag and bakeTimeoutSecs are validated", () => {
+    const dir = mkdtempSync(join(tmpdir(), "t3s-cfg-"));
+    tempDirs.push(dir);
+    const write = (extra: string) => {
+      const file = join(dir, `sentinel-${Math.random().toString(36).slice(2)}.yaml`);
+      writeFileSync(
+        file,
+        `domain: example.com\ncontrolHost: ctrl.example.com\ncontrolSecret: ${"a".repeat(64)}\nstateDir: ${dir}/state\nhub:\n  host: hub.example.com\n${extra}`,
+      );
+      return file;
+    };
+    const ok = loadConfig(
+      write(`boat:\n  injectFiles:\n    - { from: ${dir}/x, to: "~/x", bake: true }\nprojects:\n  a: { snapshot: env-a, workdir: /home/user/a, bakeTimeoutSecs: 3600 }\n`),
+    );
+    expect(ok.boat.injectFiles[0]!.bake).toBe(true);
+    expect(ok.projects.a!.bakeTimeoutSecs).toBe(3600);
+    expect(() => loadConfig(write(`boat:\n  injectFiles:\n    - { from: ${dir}/x, to: "~/x", bake: "yes" }\n`))).toThrow(/bake" must be true or false/);
+    expect(() => loadConfig(write(`projects:\n  a: { snapshot: env-a, workdir: /home/user/a, bakeTimeoutSecs: 5 }\n`))).toThrow(/bakeTimeoutSecs/);
+  });
+
   test("reaper never kills an in-flight bake VM; env-* always bakes from base-t3", async () => {
     const config = makeTestConfig();
     const state = new StateStore(config.stateDir, config);

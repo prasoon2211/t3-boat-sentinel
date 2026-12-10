@@ -239,7 +239,14 @@ let orphanCommandScanState = null;
 let runawayKillState = null;
 let runawayKillInFlight = false;
 
-const CPU_COUNT = availableParallelism();
+// Container sandboxes (e.g. Daytona) see the HOST in /proc/stat, /proc/loadavg, /proc/meminfo, /proc/pressure and
+// /proc/vmstat: dozens of cores, shared load and memory. Their cgroup v2 files describe the sandbox itself, so the
+// watchdog reads those whenever the cgroup sets a CPU quota. A full VM (Boat) has no quota on its root cgroup and
+// keeps reading /proc as before.
+const CGROUP_DIR = "/sys/fs/cgroup";
+const CGROUP_CPUS = readCgroupCpuQuota();
+const USE_CGROUP = CGROUP_CPUS !== null && existsSync(`${CGROUP_DIR}/cpu.stat`);
+const CPU_COUNT = USE_CGROUP ? Math.max(1, Math.round(CGROUP_CPUS)) : availableParallelism();
 let cpuPrev = readCpu();
 let cpuLoad = 0;
 let baselineOomKill = readOomKill();
@@ -255,7 +262,43 @@ function markSawThread() {
   }
 }
 
+/** CPUs the cgroup's `cpu.max` quota allows (e.g. "400000 100000" -> 4), or null without a quota. */
+function readCgroupCpuQuota() {
+  try {
+    const [quota, period] = readFileSync(`${CGROUP_DIR}/cpu.max`, "utf8").trim().split(/\s+/);
+    if (quota === "max") return null;
+    const cpus = Number(quota) / Number(period);
+    return Number.isFinite(cpus) && cpus > 0 ? cpus : null;
+  } catch {
+    return null;
+  }
+}
+
+function readCgroupNumber(file) {
+  try {
+    const value = readFileSync(`${CGROUP_DIR}/${file}`, "utf8").trim();
+    const n = Number(value);
+    return value !== "max" && Number.isFinite(n) ? n : null;
+  } catch {
+    return null;
+  }
+}
+
+function readCgroupKey(file, key) {
+  try {
+    const match = new RegExp(`^${key}\\s+(\\d+)$`, "m").exec(readFileSync(`${CGROUP_DIR}/${file}`, "utf8"));
+    return match ? Number(match[1]) : null;
+  } catch {
+    return null;
+  }
+}
+
 function readCpu() {
+  if (USE_CGROUP) {
+    // busy: CPU time this cgroup used; total: wall time across its CPUs (same units: microseconds)
+    const usage = readCgroupKey("cpu.stat", "usage_usec");
+    if (usage !== null) return { busy: usage, total: (Number(process.hrtime.bigint()) / 1000) * CPU_COUNT };
+  }
   const fields = readFileSync("/proc/stat", "utf8").split("\n")[0].trim().split(/\s+/).slice(1).map(Number);
   const idle = fields[3] + (fields[4] ?? 0);
   const total = fields.reduce((a, b) => a + b, 0);
@@ -271,6 +314,16 @@ function sampleCpu() {
 }
 
 function readMemInfo() {
+  if (USE_CGROUP) {
+    const max = readCgroupNumber("memory.max");
+    const current = readCgroupNumber("memory.current");
+    if (max !== null && current !== null) {
+      // Page cache the kernel can drop counts as available, as MemAvailable does
+      const reclaimable = readCgroupKey("memory.stat", "inactive_file") ?? 0;
+      const used = Math.max(0, current - reclaimable);
+      return { totalKb: Math.round(max / 1024), availableKb: Math.round(Math.max(0, max - used) / 1024) };
+    }
+  }
   try {
     const text = readFileSync("/proc/meminfo", "utf8");
     const total = /^MemTotal:\s+(\d+)\s+kB/m.exec(text);
@@ -283,6 +336,8 @@ function readMemInfo() {
 }
 
 function readLoadAvg() {
+  // A cgroup has no load average of its own: the CPUs it keeps busy (smoothed) stand in for it
+  if (USE_CGROUP) return Math.round(cpuLoad * 100) / 100;
   try {
     const load1 = Number(readFileSync("/proc/loadavg", "utf8").trim().split(/\s+/)[0]);
     return Number.isFinite(load1) ? load1 : null;
@@ -292,6 +347,10 @@ function readLoadAvg() {
 }
 
 function readOomKill() {
+  if (USE_CGROUP) {
+    const kills = readCgroupKey("memory.events", "oom_kill");
+    if (kills !== null) return kills;
+  }
   try {
     const match = /^oom_kill\s+(\d+)$/m.exec(readFileSync("/proc/vmstat", "utf8"));
     return match ? Number(match[1]) : null;
@@ -1356,7 +1415,7 @@ async function readVmFacts() {
   const load1 = readLoadAvg();
   let io = null;
   try {
-    io = parsePressure(await readFile("/proc/pressure/io", "utf8"));
+    io = parsePressure(await readFile(USE_CGROUP && existsSync(`${CGROUP_DIR}/io.pressure`) ? `${CGROUP_DIR}/io.pressure` : "/proc/pressure/io", "utf8"));
   } catch {
     // no PSI on this kernel
   }

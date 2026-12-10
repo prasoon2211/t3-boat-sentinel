@@ -6,6 +6,7 @@ import { AgentConfigSync } from "./agent-config-sync.ts";
 import {
   CELESTO_MISSING_KEY_MESSAGE,
   INSTABOX_MISSING_KEY_MESSAGE,
+  DAYTONA_MISSING_KEY_MESSAGE,
   asSandboxProvider,
   createSandboxProvider,
   type LegacyBoatClient,
@@ -536,6 +537,9 @@ async function main(): Promise<void> {
         }
         if (env.config.provider?.type === "instabox" && !env.config.provider.apiKey) {
           throw new Error(INSTABOX_MISSING_KEY_MESSAGE);
+        }
+        if (env.config.provider?.type === "daytona" && !env.config.provider.apiKey) {
+          throw new Error(DAYTONA_MISSING_KEY_MESSAGE);
         }
       }
       const versionWarning = hubT3VersionWarning(config);

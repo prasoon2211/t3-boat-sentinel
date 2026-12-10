@@ -4,12 +4,14 @@ import type { SentinelConfig } from "../config.ts";
 import { BoatApiProvider } from "./boat-api.ts";
 import { BoatProvider } from "./boat.ts";
 import { CelestoProvider } from "./celesto.ts";
+import { DaytonaProvider } from "./daytona.ts";
 import { InstaBoxProvider } from "./instabox.ts";
 import { SandboxSdkProvider } from "./sandbox-sdk.ts";
 import type { SandboxProvider } from "./types.ts";
 
 export { BoatApiProvider, type BoatApiProviderOptions } from "./boat-api.ts";
 export { BoatProvider } from "./boat.ts";
+export { DAYTONA_MISSING_KEY_MESSAGE, DaytonaProvider, type DaytonaProviderOptions, type DaytonaResources } from "./daytona.ts";
 export { CELESTO_MISSING_KEY_MESSAGE, CelestoProvider, type CelestoProviderOptions } from "./celesto.ts";
 export {
   INSTABOX_MISSING_KEY_MESSAGE,
@@ -90,6 +92,21 @@ export function createSandboxProvider(
       templateId: prov.templateId,
       user: prov.user,
       sizeMap: prov.sizeMap,
+    });
+  }
+  if (prov.type === "daytona") {
+    return new DaytonaProvider({
+      apiKey: prov.apiKey,
+      baseUrl: prov.baseUrl,
+      target: prov.target,
+      sourceSnapshot: prov.sourceSnapshot,
+      user: prov.user,
+      snapshotPrefix: prov.snapshotPrefix,
+      label: prov.label,
+      baseResources: prov.baseResources,
+      sourceImage: prov.sourceImage,
+      autoArchiveMinutes: prov.autoArchiveMinutes,
+      autoStopMinutes: prov.autoStopMinutes,
     });
   }
   if (prov.type === "instabox") {

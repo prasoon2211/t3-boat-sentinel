@@ -90,6 +90,25 @@ hub:
 #   adapter: daytona
 #   options: {}
 #
+# Or run Hub chats on Daytona (daytona.io) sandboxes with the native provider: stop/start for sleep
+# and settle, snapshots for bakes (a chat sandbox boots from a project snapshot in ~5 s), private
+# preview URLs gated by Daytona's per-sandbox token, and file transfer that keeps secrets out of
+# command logs. Daytona containers have no systemd, so T3 runs under provision-base.sh's supervisor.
+# Sandboxes are labelled `t3-sentinel=<label>`; sentinel never lists or deletes any other sandbox in
+# the organization. Daytona cannot resize sandboxes: every chat gets the base bake's resources, and
+# per-project `size` has no effect. The API key needs sandbox and snapshot read/write/delete.
+# provider:
+#   type: daytona
+#   apiKey: ${DAYTONA_API_KEY}   # optional; falls back to the DAYTONA_API_KEY environment variable
+#   # target: us                 # region; default: the organization's default
+#   # label: "1"                 # value of the t3-sentinel label (use a different one per Sentinel)
+#   # snapshotPrefix: t3s-       # Daytona snapshot names: <prefix><name>--<version>
+#   # baseResources: { cpu: 4, memory: 8, disk: 10 }   # GiB; builds the base from sourceImage instead of
+#   #                                                  # the daytona-large snapshot (within your org limits)
+#   # autoArchiveMinutes: 10080  # stopped sandboxes move to cold storage after this (Daytona default 7 days)
+#   # autoStopMinutes: 60        # safety net: Daytona stops a chat sandbox this long after sentinel last heard its
+#   #                            # watchdog (renewed every heartbeat; running processes alone are not Daytona activity)
+#
 # Or run Hub chats on Celesto (celesto.ai) cloud computers. No snapshots: T3 installs at every boot.
 # Uploads (boot secrets included) travel inside Celesto exec requests, published URLs are public
 # (T3's bearer auth is the only gate) and provider sign-ins are not kept. The Free plan (nano only)
@@ -284,6 +303,12 @@ boat:
   #   - from: /opt/t3-sentinel/extra-config.json
   #     to: ~/.config/my-tool/config.json
   #     mode: "600"
+  #     bake: true   # also place it in project bake VMs while bakeCmd runs (e.g. git credentials for a private
+  #                  # clone); deleted before the snapshot is saved. Default false: bakes never see injectFiles.
+  # Environment for T3 itself and the agents it starts (e.g. CLAUDE_CODE_OAUTH_TOKEN from `claude setup-token`):
+  # inject a KEY=value file to ~/.t3-sentinel/t3.env; provision-base.sh loads it before T3 starts. Never baked.
+  #   - from: /opt/t3-sentinel/t3.env
+  #     to: ~/.t3-sentinel/t3.env
   # Optional content-hashed directories synced into base-t3 (e.g. your local agent skills).
   # If the SHA-256 hash matches the snapshot, new chat VMs upload 0 bytes; if a skill changed,
   # only the modified/added/deleted delta is sent without waiting for a rebake. Waking VMs receive
@@ -383,6 +408,9 @@ projects:
   my-app:
     snapshot: env-my-app
     # size: large   # optional per-project override (defaults to boat.defaultSize)
+    # bakeTimeoutSecs: 1800   # how long bakeCmd may run (default 900)
+    # Several projects may share one snapshot (e.g. sibling repos baked into one workspace by one project's
+    # bakeCmd): a bake is recorded for all of them, and T3 self-update rebakes each snapshot once.
     # Optional named Boat environment (repos, variables, and secret files) that brand-new chat VMs
     # for this project start from. Bakes and resumed VMs never use it.
     # The environment must already exist in Boat (`boat env list`).

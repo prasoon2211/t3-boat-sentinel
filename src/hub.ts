@@ -7816,6 +7816,10 @@ export class HubServer {
         const updated = this.state.updateHubSandbox(sb.sandboxId, (s) => {
           s.lastHeartbeatAt = new Date().toISOString();
         });
+        // Provider-side safety net (e.g. Daytona auto-stop): renewed while Sentinel hears the watchdog
+        this.boat.renewLease?.(sb.sandboxId).catch((err) =>
+          console.warn(`[hub] could not renew the provider lease of ${sb.sandboxId}: ${redactForLog(err)}`),
+        );
         // Observational only, and kept in memory: the facts hold command lines, never state.json
         try {
           if (updated) this.vmHealth.ingest(this.vmHealthSandbox(updated), payload.detail, Date.now());
@@ -9015,11 +9019,19 @@ export class HubServer {
     bg.done = bg.done.then(() => wave);
   }
 
-  /** Projects whose own snapshot a self-update rebakes (the rest boot from base-t3). */
+  /**
+   * Projects whose own snapshot a self-update rebakes (the rest boot from base-t3). Projects that share one
+   * snapshot are baked once, through the first of them with a `bakeCmd` (else the first listed).
+   */
   private selfUpdateProjectTargets(): string[] {
-    return Object.entries(this.state.getAllProjects(this.config))
-      .filter(([, proj]) => proj.snapshot !== this.config.boat.baseSnapshot)
-      .map(([name]) => name);
+    const bySnapshot = new Map<string, string>();
+    for (const [name, proj] of Object.entries(this.state.getAllProjects(this.config))) {
+      if (proj.snapshot === this.config.boat.baseSnapshot) continue;
+      const chosen = bySnapshot.get(proj.snapshot);
+      if (chosen === undefined) bySnapshot.set(proj.snapshot, name);
+      else if (proj.bakeCmd && !this.state.getAllProjects(this.config)[chosen]?.bakeCmd) bySnapshot.set(proj.snapshot, name);
+    }
+    return [...bySnapshot.values()];
   }
 
   /**

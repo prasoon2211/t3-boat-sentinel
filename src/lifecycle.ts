@@ -827,6 +827,9 @@ export class LifecycleManager {
             s.lastHeartbeatAt = new Date().toISOString();
           }
         });
+        this.boat.renewLease?.(payload.sandboxId).catch((err) =>
+          console.warn(`[lifecycle] could not renew the provider lease of ${payload.sandboxId}: ${err instanceof Error ? err.message : String(err)}`),
+        );
         break;
 
       case "all-archived": {
@@ -1150,12 +1153,19 @@ export class LifecycleManager {
 
         let bakeFailure: unknown = null;
         let bakeFailed = false;
+        // `injectFiles` marked `bake: true` (e.g. git credentials for a private clone) exist only while bakeCmd runs
+        let bakeFiles: string[] = [];
         try {
+          bakeFiles = await this.stageBakeInjectFiles(tempId);
           console.log(`[bake] running bakeCmd for ${target}...`);
-          await execOk(project.bakeCmd, 900);
+          await execOk(project.bakeCmd, project.bakeTimeoutSecs ?? 900);
         } catch (err) {
           bakeFailed = true;
           bakeFailure = err;
+        }
+        if (bakeFiles.length > 0) {
+          // Deliberately not abortable, and fatal when it fails: the snapshot must never carry these files
+          await this.removeBakeInjectFiles(tempId, bakeFiles);
         }
         if (bakeKlavSandbox) {
           try {
@@ -1275,12 +1285,20 @@ export class LifecycleManager {
       endStep("done");
 
       const t3Version = parsed.t3Version ?? "unknown";
-      this.state.setBake(target, {
+      const bakeRecord = {
         snapshot: snapshotName,
         t3Version,
         bakedAt: new Date().toISOString(),
         ...(bakedSyncManifest ? { syncManifest: bakedSyncManifest } : {}),
-      });
+      };
+      this.state.setBake(target, bakeRecord);
+      // Projects that share this snapshot (e.g. sibling repos baked into one workspace) are baked by this run too:
+      // record it for them, so the daily schedule and version checks do not bake the same snapshot again
+      if (!isBase) {
+        for (const [name, other] of Object.entries(allProjects)) {
+          if (name !== target && other.snapshot === snapshotName) this.state.setBake(name, { ...bakeRecord });
+        }
+      }
       console.log(`[bake] snapshot "${snapshotName}" ready (${t3Version})`);
       return { snapshot: snapshotName, t3Version, descriptor: parsed.descriptor, authSession: parsed.authSession };
     } finally {
@@ -1291,6 +1309,32 @@ export class LifecycleManager {
       await this.boat.delete(tempId).catch((e) => console.warn(`[bake] cleanup delete deferred to reaper:`, e));
       void this.reaperTick();
     }
+  }
+
+  /** Places the `injectFiles` marked `bake: true` into a bake VM; returns their remote paths. */
+  private async stageBakeInjectFiles(sandboxId: string): Promise<string[]> {
+    const placed: string[] = [];
+    for (const file of this.config.boat.injectFiles) {
+      if (!file.bake || !existsSync(file.from)) continue;
+      const remoteDir = file.to.includes("/") ? file.to.slice(0, file.to.lastIndexOf("/")) : ".";
+      await this.boat.execOk(sandboxId, `mkdir -p ${remoteDir}`, 30);
+      placed.push(file.to);
+      await this.boat.upload(sandboxId, file.from, file.to);
+      await this.boat.execOk(sandboxId, `chmod ${file.mode ?? "600"} ${file.to}`, 30);
+    }
+    if (placed.length > 0) console.log(`[bake] placed ${placed.length} bake-time inject file(s) for bakeCmd`);
+    return placed;
+  }
+
+  /** Deletes the bake-time inject files again and checks they are gone, so no snapshot carries them. */
+  private async removeBakeInjectFiles(sandboxId: string, paths: string[]): Promise<void> {
+    const quoted = paths.map((p) => (p.startsWith("~/") ? `"$HOME"/${shellQuote(p.slice(2))}` : shellQuote(p)));
+    await this.boat.execOk(
+      sandboxId,
+      `rm -f ${quoted.join(" ")}\nfor f in ${quoted.join(" ")}; do [ ! -e "$f" ] || { echo "bake-time inject file $f still present" >&2; exit 1; }; done`,
+      30,
+    );
+    console.log(`[bake] removed ${paths.length} bake-time inject file(s) before saving`);
   }
 
   async reaperTick(): Promise<void> {
@@ -2229,6 +2273,7 @@ export function defaultPreviewAllowedHosts(config: SentinelConfig): string | nul
   if (!provider || provider.type === "boat" || provider.type === "boat-api") return ".on.boat.dev";
   if (provider.type === "celesto") return ".celesto.ai";
   if (provider.type === "instabox") return ".instabox.tech";
+  if (provider.type === "daytona") return ".daytonaproxy01.net";
   if (provider.type === "sandbox-sdk") {
     const known: Record<string, string> = {
       e2b: ".e2b.app",
