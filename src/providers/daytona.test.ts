@@ -72,6 +72,11 @@ class FakeDaytona {
         s.state = "stopped";
         return json(200, s);
       }
+      if (method === "POST" && action === "archive") {
+        if (s.state !== "stopped") return json(400, { message: "Sandbox is not stopped" });
+        s.state = "archived";
+        return json(200, {});
+      }
       if (method === "POST" && action === "start") {
         s.state = "started";
         return json(200, s);
@@ -269,6 +274,27 @@ describe("DaytonaProvider", () => {
     fake.execHandler = () => ({ exitCode: 0, result: frame(0, "t3s-resume:missing\n") });
     expect(await p.resume(id, "default")).toBe("data_expired");
     expect(await p.resume("nope", "default")).toBe("data_expired");
+  });
+
+  test("archive stops a running sandbox first, archives it once, and resume brings it back", async () => {
+    const fake = new FakeDaytona();
+    const p = makeProvider(fake);
+    const id = await p.create({ name: "t3s-hub-j", size: "default" });
+    await p.archive(id);
+    expect(fake.sandboxes.get(id)!.state).toBe("archived");
+    const archives = fake.calls.filter((c) => c.url.pathname.endsWith(`/sandbox/${id}/archive`)).length;
+    await p.archive(id);
+    expect(fake.calls.filter((c) => c.url.pathname.endsWith(`/sandbox/${id}/archive`)).length).toBe(archives);
+    let script = "";
+    fake.execHandler = (cmd) => {
+      script = cmd;
+      return { exitCode: 0, result: frame(0, "t3s-resume:ok\n") };
+    };
+    expect(await p.resume(id, "default")).toBe("resumed");
+    expect(fake.sandboxes.get(id)!.state).toBe("started");
+    // Daytona's archive restore leaves /var and /var/lib at 0700: resume puts them back
+    expect(script).toContain("/var /var/lib");
+    expect(script).toContain("chmod 755");
   });
 });
 

@@ -261,10 +261,13 @@ boat:
   # Hub, with deleteWhen archived-or-settled: a VM whose chats are all settled (not archived or deleted) is
   # "park"ed (default: stopped, the chat stays in the sidebar, it does not count toward hub.maxSandboxes and
   # wakes when you continue it; once parkedTtlHours or hub.maxParkedSandboxes is reached, the VM is deleted
-  # in Boat to free its snapshot and the chat stays read only) or "delete"d
+  # in Boat to free its snapshot and the chat stays read only) or "delete"d. On Daytona a parked VM is also
+  # archived (moved to cold storage: no disk quota; waking it takes longer than from a plain stop)
   settleAction: park
   # Hub: hours to keep a parked (settled) VM before deleting it in Boat and marking its chat read only
-  # (default 48 = 2 days; Boat itself drops stopped VM disks after 14 days / 336h)
+  # (default 48 = 2 days; Boat itself drops stopped VM disks after 14 days / 336h). 0 keeps parked VMs until
+  # their chat is archived (Daytona, where a parked VM sits archived in cold storage; pair with
+  # hub.maxParkedSandboxes: 0)
   parkedTtlHours: 48
   # Optional global default: automatically resize an overloaded Hub chat VM in place (same disk,
   # worktree, files and chat history). The in-VM watchdog reports sustained memory+CPU pressure,
@@ -407,6 +410,7 @@ slots: []
 projects:
   my-app:
     snapshot: env-my-app
+    # title: My App   # Hub: name in T3 (default: the key). T3 merges same-repo projects of all environments
     # size: large   # optional per-project override (defaults to boat.defaultSize)
     # bakeTimeoutSecs: 1800   # how long bakeCmd may run (default 900)
     # Several projects may share one snapshot (e.g. sibling repos baked into one workspace by one project's

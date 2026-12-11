@@ -460,7 +460,10 @@ describe("config & auth primitives", () => {
     const uncapped = loadConfig(writePreviewConfig("hub:\n  host: hub.example.com\n  maxParkedSandboxes: 0\n"));
     expect(uncapped.hub?.maxParkedSandboxes).toBe(0);
 
-    for (const badTtl of [0, -5, "soon"]) {
+    const keep = loadConfig(writePreviewConfig("boat:\n  parkedTtlHours: 0\nhub:\n  host: hub.example.com\n"));
+    expect(keep.boat.parkedTtlHours).toBe(0);
+
+    for (const badTtl of [-5, "soon"]) {
       expect(() => loadConfig(writePreviewConfig(`boat:\n  parkedTtlHours: ${badTtl}\n`))).toThrow("boat.parkedTtlHours");
     }
     for (const badMax of [-1, 1.5, "many"]) {
@@ -1026,6 +1029,19 @@ describe("LifecycleManager hardening", () => {
     expect(ok.projects.a!.bakeTimeoutSecs).toBe(3600);
     expect(() => loadConfig(write(`boat:\n  injectFiles:\n    - { from: ${dir}/x, to: "~/x", bake: "yes" }\n`))).toThrow(/bake" must be true or false/);
     expect(() => loadConfig(write(`projects:\n  a: { snapshot: env-a, workdir: /home/user/a, bakeTimeoutSecs: 5 }\n`))).toThrow(/bakeTimeoutSecs/);
+  });
+
+  test("a project's title is validated", () => {
+    const dir = mkdtempSync(join(tmpdir(), "t3s-cfg-"));
+    tempDirs.push(dir);
+    const write = (projects: string) => {
+      const file = join(dir, `sentinel-${Math.random().toString(36).slice(2)}.yaml`);
+      writeFileSync(file, `domain: example.com\ncontrolHost: ctrl.example.com\ncontrolSecret: ${"a".repeat(64)}\nstateDir: ${dir}/state\nhub:\n  host: hub.example.com\nprojects:\n${projects}`);
+      return file;
+    };
+    expect(loadConfig(write(`  atlas-core: { snapshot: env-a, workdir: /home/user/a, title: Atlas }\n`)).projects["atlas-core"]!.title).toBe("Atlas");
+    expect(() => loadConfig(write(`  a: { snapshot: env-a, workdir: /home/user/a, title: "  " }\n`))).toThrow(/title/);
+    expect(() => loadConfig(write(`  a: { snapshot: env-a, workdir: /home/user/a, title: 5 }\n`))).toThrow(/title/);
   });
 
   test("reaper never kills an in-flight bake VM; env-* always bakes from base-t3", async () => {
@@ -2597,6 +2613,33 @@ describe("Single-Environment Hub Multiplexer (1 env -> N parallel Boat VMs)", ()
       >)[0].id,
     );
   }
+
+  test("a project's title names its Hub project in the app, else its key", async () => {
+    const vm = startFakeVmT3Server("project-title");
+    cleanups.push(() => vm.server.stop(true));
+    const titled = await startHubWithVm(vm, "t3-sentinel-hub-title-", {
+      patchConfig: (cfg) => ({
+        ...cfg,
+        projects: Object.fromEntries(Object.entries(cfg.projects).map(([k, p]) => [k, { ...p, title: "My App" }])),
+      }),
+    });
+    const client = await connectHubClient(titled.handle, titled.cfg);
+    client.request("shell", "orchestration.subscribeShell");
+    const snap = await client.waitForFrame((f) => f._tag === "Chunk" && f.requestId === "shell");
+    const projects = ((snap.values as Array<Record<string, unknown>>)[0].snapshot as Record<string, unknown>).projects as Array<
+      Record<string, unknown>
+    >;
+    expect(projects.map((p) => p.title)).toEqual(["My App"]);
+
+    const plain = await startHubWithVm(vm, "t3-sentinel-hub-title-plain-");
+    const client2 = await connectHubClient(plain.handle, plain.cfg);
+    client2.request("shell", "orchestration.subscribeShell");
+    const snap2 = await client2.waitForFrame((f) => f._tag === "Chunk" && f.requestId === "shell");
+    const projects2 = ((snap2.values as Array<Record<string, unknown>>)[0].snapshot as Record<string, unknown>).projects as Array<
+      Record<string, unknown>
+    >;
+    expect(projects2.map((p) => p.title)).toEqual(Object.keys(plain.cfg.projects));
+  });
 
   /** An `orchestration.launchThread` payload shaped like the T3 app's first send in a new chat. */
   function clientLaunchPayload(threadId: string, projectId: string, text = "Hello", title = "Providers") {
@@ -4519,6 +4562,8 @@ describe("Single-Environment Hub Multiplexer (1 env -> N parallel Boat VMs)", ()
         parkedTtlHours?: number;
         vms?: number;
         settleAction?: "park" | "delete";
+        /** Gives the fake provider an `archive` (cold storage, like Daytona) that records its calls here. */
+        archived?: string[];
       } = {},
     ) {
       const vms = Array.from({ length: opts.vms ?? 1 }, (_, i) => startFakeVmT3Server(`${prefix}-${i + 1}`));
@@ -4545,6 +4590,9 @@ describe("Single-Environment Hub Multiplexer (1 env -> N parallel Boat VMs)", ()
       });
       // One fake VM per sandbox, as in production (each lists only its own threads)
       hub.boat.hostPublic = async (id: string) => vms[Number(id.slice("sb-".length)) - 1].url;
+      const archived = opts.archived;
+      // The Hub wraps the fake Boat client in a provider: give that provider the method
+      if (archived) (hub.handle.hub as unknown as { boat: { archive?: (id: string) => Promise<void> } }).boat.archive = async (id) => void archived.push(id);
       const client: HubClient = await connectHubClient(hub.handle, hub.cfg);
       await launchThreadOnHub(client, "thread-p");
       const sandboxId = hub.handle.state.listHubSandboxes()[0].sandboxId;
@@ -4583,6 +4631,14 @@ describe("Single-Environment Hub Multiplexer (1 env -> N parallel Boat VMs)", ()
       await handle.hub!.handleWatchdogEvent({ slot: `hub:${sandboxId}`, sandboxId, event: "all-archived" });
       expect(boat.deleted).toEqual([]);
       expect(boat.stopped).toEqual([sandboxId]);
+    });
+
+    test("a provider with cold storage gets a parked VM archived after the stop", async () => {
+      const archived: string[] = [];
+      const { boat, handle, sandboxId } = await parkedChat("park-archive", { archived });
+      expect(boat.stopped).toEqual([sandboxId]);
+      expect(archived).toEqual([sandboxId]);
+      expect(typeof handle.state.getHubSandbox(sandboxId)!.parkedAt).toBe("string");
     });
 
     test("settleAction delete keeps deleting a settled chat's VM", async () => {
@@ -4829,6 +4885,18 @@ describe("Single-Environment Hub Multiplexer (1 env -> N parallel Boat VMs)", ()
       expect(handle.state.getHub()?.expiredThreads?.["thread-p"]).toMatchObject({ sandboxId, reason: "parked-ttl", ttlHours: 12 });
       dispatch(client, "unsettle", "thread-p", "thread.unsettle", { reason: "user" });
       expect(failureText(await exitFrame(client, "unsettle"))).toContain("expired after 12 hours settled");
+    });
+
+    test("boat.parkedTtlHours 0 keeps a parked VM however long it stays settled", async () => {
+      const { boat, handle, client, sandboxId } = await parkedChat("park-no-ttl", { parkedTtlHours: 0 });
+      handle.state.updateHubSandbox(sandboxId, (s) => {
+        s.sleepingSince = new Date(Date.now() - 365 * 24 * 3600_000).toISOString();
+      });
+      expect(await handle.hub!.expireParkedSandboxes()).toBe(0);
+      expect(boat.deleted).toEqual([]);
+      expect(handle.state.getHub()?.expiredThreads?.["thread-p"]).toBeUndefined();
+      expect(typeof handle.state.getHubSandbox(sandboxId)!.parkedAt).toBe("string");
+      expect((await shellThreads(client, "shell-keep")).map((t) => t.id)).toEqual(["thread-p"]);
     });
 
     test("hub.maxParkedSandboxes retires oldest parked VMs immediately on park and during sweep", async () => {

@@ -1362,7 +1362,8 @@ export class HubServer {
       this.config.t3.version = persistedUpdate.version;
       this.config.t3.channel = persistedUpdate.channel;
     }
-    this.parkedTtlMs = (config.boat.parkedTtlHours ?? DEFAULT_PARKED_TTL_HOURS) * HOUR_MS;
+    const parkedTtlHours = config.boat.parkedTtlHours ?? DEFAULT_PARKED_TTL_HOURS;
+    this.parkedTtlMs = parkedTtlHours > 0 ? parkedTtlHours * HOUR_MS : Number.POSITIVE_INFINITY;
     this.maxParkedSandboxes = config.hub?.maxParkedSandboxes ?? DEFAULT_MAX_PARKED_SANDBOXES;
     this.autoArchiveAfterMs = (config.hub?.autoArchiveAfterHours ?? 0) * HOUR_MS;
     this.autoArchiveOnLimit = config.hub?.autoArchiveOnLimit === true;
@@ -2454,14 +2455,14 @@ export class HubServer {
       return {
         ...cached,
         id: projectId,
-        title: key,
+        title: proj.title?.trim() || key,
         workspaceRoot: proj.workdir,
         ...(!captured && derivedIdentity ? { repositoryIdentity: derivedIdentity } : {}),
       };
     }
     return {
       id: projectId,
-      title: key,
+      title: proj.title?.trim() || key,
       workspaceRoot: proj.workdir,
       ...(derivedIdentity ? { repositoryIdentity: derivedIdentity } : {}),
       defaultModelSelection: null,
@@ -5261,6 +5262,7 @@ export class HubServer {
         });
         console.log(`[hub] parked sleeping sandbox ${sandboxId} (${sb.project}): its chats are settled — trigger: ${request.trigger}`);
         this.pushSleepingSandboxViews(sandboxId);
+        await this.archiveParkedSandbox(sandboxId);
         await this.evictExcessParkedSandboxes(sandboxId);
       }
       return true;
@@ -5329,7 +5331,7 @@ export class HubServer {
   async expireParkedSandboxes(now = Date.now()): Promise<number> {
     let expired = 0;
     const ttlHours = this.parkedTtlMs / HOUR_MS;
-    for (const sb of this.liveParkedSandboxes()) {
+    for (const sb of Number.isFinite(this.parkedTtlMs) ? this.liveParkedSandboxes() : []) {
       // Measure from the stop, which may be an idle sleep before the park
       const stoppedAt = Date.parse(sb.sleepingSince ?? sb.parkedAt!);
       if (!Number.isFinite(stoppedAt) || now - stoppedAt < this.parkedTtlMs) continue;
@@ -7465,6 +7467,18 @@ export class HubServer {
     });
     this.announceStoppedRuns(sandboxId);
     for (const tid of sb.threadIds) this.mcp.notifyThreadChanged(tid);
+    if (park) await this.archiveParkedSandbox(sandboxId);
+  }
+
+  /** Moves a parked VM to the provider's cold storage when it has one (Daytona `archived`). Best effort. */
+  private async archiveParkedSandbox(sandboxId: string): Promise<void> {
+    if (!this.boat.archive) return;
+    try {
+      await this.boat.archive(sandboxId);
+      console.log(`[hub] archived parked sandbox ${sandboxId}`);
+    } catch (err) {
+      console.warn(`[hub] archive of parked sandbox ${sandboxId} failed (left stopped): ${redactForLog(err)}`);
+    }
   }
 
   /** `pull: false` skips the teardown read of provider sign-ins (a VM that cannot be reached). */

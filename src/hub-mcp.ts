@@ -1912,7 +1912,7 @@ export class HubMcpHandler {
     return {
       ...base,
       id,
-      title: typeof base.title === "string" && base.title.trim() ? base.title.trim() : key,
+      title: proj.title?.trim() || (typeof base.title === "string" && base.title.trim() ? base.title.trim() : key),
       workspaceRoot: proj.workdir,
       repositoryIdentity: repoId,
       defaultModelSelection: defaultSel,

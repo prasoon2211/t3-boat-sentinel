@@ -519,6 +519,18 @@ export class DaytonaProvider implements SandboxProvider {
     await this.waitForState(id, ["stopped", "archived"], 300_000, `stop ${id}`);
   }
 
+  /**
+   * Moves a stopped sandbox to Daytona's archived state (filesystem in object storage, no disk quota).
+   * Does not wait for the archive to finish: `resume` waits out `archiving` and starts it from cold storage.
+   */
+  async archive(id: string): Promise<void> {
+    const state = (await this.getSandbox(id)).state;
+    if (state === "archived" || state === "archiving") return;
+    if (state !== "stopped") await this.pause(id);
+    await this.api("POST", `/sandbox/${encodeURIComponent(id)}/archive`, { timeoutMs: 60_000 });
+    this.leases.delete(id);
+  }
+
   async resume(id: string, _size: string): Promise<ResumeResult> {
     let state: string | undefined;
     try {
@@ -543,9 +555,12 @@ export class DaytonaProvider implements SandboxProvider {
     // The disk survives a stop, processes do not. Sentinel's wake paths only re-provision when boot state changed
     // (on Boat, T3 survives a resume), so restart the supervisor loops provision-base.sh left on disk (each holds a
     // flock, so one already running is left alone) and wait for T3 to listen again.
+    // A restore from Daytona's archive brings /var and /var/lib back as 0700 (a fresh sandbox of the same snapshot
+    // has 0755), which locks the run user out of /var/run (the Docker socket) and /var/lib: put them back first.
     const check = await this.exec(
       id,
       [
+        `for d in /var /var/lib; do [ "$(sudo -n stat -c %a "$d")" = 700 ] && sudo -n chmod 755 "$d"; done`,
         `if [ ! -f ${DAYTONA_PROVISION_MARKER} ]; then echo t3s-resume:missing; exit 0; fi`,
         `for s in ~/.t3-sentinel/*-supervisor.sh; do [ -f "$s" ] || continue`,
         `  nohup setsid bash "$s" </dev/null >/dev/null 2>&1 &`,

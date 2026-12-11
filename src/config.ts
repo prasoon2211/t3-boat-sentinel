@@ -351,6 +351,11 @@ export interface ProjectConfig {
    * T3 starts, discarding what the snapshot's bake left. Resumed VMs are never touched.
    */
   syncToRemoteOnStart?: boolean;
+  /**
+   * Hub: the project's name in T3 (default: the project's key). T3 groups the projects of all environments
+   * that share a git repository, so giving them the same title shows one project with that name.
+   */
+  title?: string;
   /** Overrides the top-level `git` identity for this project's VMs (field by field). */
   git?: GitIdentityConfig;
 }
@@ -636,6 +641,7 @@ export interface BoatConfig {
    * Hub only: hours to keep a parked (settled) VM stopped before deleting it in Boat and marking its
    * chat read only (default 48 = 2 days; Boat itself drops stopped VM disks after 14 days / 336h).
    */
+  /** 0 = never: a parked VM is kept until its chat is archived or deleted (or `hub.maxParkedSandboxes` retires it). */
   parkedTtlHours?: number;
   reaperIntervalSecs: number;
   /** Safety cap in hours for sleeping sandboxes (0 = disabled, default 0 to prevent surprise data loss). */
@@ -1316,7 +1322,11 @@ function parseBoatConfig(rawValue: unknown, pathPrefix: string, base?: BoatConfi
   const archiveGraceSecs = numericField(raw.archiveGraceSecs, `${pathPrefix}.archiveGraceSecs`, base?.archiveGraceSecs ?? 20, { min: 0 });
   const reaperIntervalSecs = numericField(raw.reaperIntervalSecs, `${pathPrefix}.reaperIntervalSecs`, base?.reaperIntervalSecs ?? 300, { min: 1 });
   const maxSleepingHours = numericField(raw.maxSleepingHours, `${pathPrefix}.maxSleepingHours`, base?.maxSleepingHours ?? 0, { min: 0 });
-  const parkedTtlHours = parsePositiveHours(raw.parkedTtlHours, `${pathPrefix}.parkedTtlHours`, base?.parkedTtlHours ?? DEFAULT_PARKED_TTL_HOURS);
+  // 0 keeps parked VMs until their chat is archived (no expiry), for providers whose parked VMs cost nothing
+  const parkedTtlHours =
+    raw.parkedTtlHours === 0 || raw.parkedTtlHours === "0"
+      ? 0
+      : parsePositiveHours(raw.parkedTtlHours, `${pathPrefix}.parkedTtlHours`, base?.parkedTtlHours ?? DEFAULT_PARKED_TTL_HOURS);
   const baseBakeHourUtc =
     raw.baseBakeHourUtc !== undefined
       ? optionalIntegerInRange(raw.baseBakeHourUtc, `${pathPrefix}.baseBakeHourUtc`, 0, 23)
@@ -2057,6 +2067,9 @@ export function loadConfig(configPath = process.env.SENTINEL_CONFIG ?? "./sentin
     }
     if (!proj?.workdir) {
       throw new Error(`Project "${key}" is missing required field "workdir"`);
+    }
+    if (proj.title !== undefined && (typeof proj.title !== "string" || proj.title.trim() === "" || /[\r\n]/.test(proj.title))) {
+      throw new Error(`Project "${key}": \`title\` must be a non-empty single-line string`);
     }
     if (proj.syncToRemoteOnStart !== undefined && typeof proj.syncToRemoteOnStart !== "boolean") {
       throw new Error(`Project "${key}": \`syncToRemoteOnStart\` must be true or false`);

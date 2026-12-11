@@ -100,6 +100,12 @@ export interface SandboxProvider {
   pause?(id: string): Promise<void>;
   /** Present when `capabilities.has("pause")`. */
   resume?(id: string, size: string): Promise<ResumeResult>;
+  /**
+   * Optional: moves a paused sandbox whose chats are all settled (a parked VM) to the provider's cold
+   * storage, where it uses no compute or disk quota. `resume` brings it back, more slowly than from a
+   * plain pause. Best effort: the Hub logs a failure and keeps the VM parked.
+   */
+  archive?(id: string): Promise<void>;
 
   /** Present when `capabilities.has("snapshots")`. */
   saveSnapshot?(id: string, name: string): Promise<void>;
