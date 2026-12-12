@@ -1,3 +1,4 @@
+import { managedAgent, resolveAgentVersion, updatedStatuses } from "./daytona-updates.ts";
 import { randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -1475,6 +1476,7 @@ export class HubServer {
     });
     if (config.hub) {
       this.state.ensureHub(config.hub.label, Object.keys(this.state.getAllProjects(config)));
+      if (this.config.provider?.type === "daytona" && this.state.getHub()?.agentBakePending) this.scheduleAgentBake();
       this.restoreLiveSandboxes();
       // Before the launches and deliveries they resume: their messages' uploads come back first
       this.restoreStagedAttachments();
@@ -1652,6 +1654,7 @@ export class HubServer {
   }
 
   stop(): void {
+    if (this.agentBakeTimer) clearTimeout(this.agentBakeTimer);
     this.cancelSelfUpdateProjectBakes();
     if (this.selfUpdateClientCycleTimer) clearTimeout(this.selfUpdateClientCycleTimer);
     this.selfUpdateClientCycleTimer = null;
@@ -2249,6 +2252,10 @@ export class HubServer {
     // Sentinel Hub has no offline staging slot: base-t3 is the live snapshot. Never invite the
     // desktop's two-phase staging flow, which would overwrite it and hide the real update progress.
     delete caps.serverUpdateStaging;
+    if (this.config.provider?.type === "daytona") {
+      caps.serverSelfUpdate = "boot-service";
+      caps.serverSelfUpdateProgress = true;
+    }
     if (this.config.hub?.preview?.mode === "desktop-proxy") delete caps.serverBrowser;
     return {
       ...base,
@@ -3200,6 +3207,7 @@ export class HubServer {
         sendRpcExitSuccess(ws, reqId, forwarded);
         return;
       }
+      if (this.config.provider?.type === "daytona") await this.refreshIdleAgents();
       const cfg = this.buildHubServerConfig();
       sendRpcExitSuccess(ws, reqId, { providers: cfg.providers ?? [] });
       return;
@@ -8170,7 +8178,21 @@ export class HubServer {
 
   /** Records a VM's provider list and returns it merged with what other live VMs confirmed. */
   private mergeVmProviders(sandboxId: string, providers: unknown[]): unknown[] {
-    return this.providerBook.merge(sandboxId, providers, (id) => this.isLiveSandbox(id));
+    let merged = this.providerBook.merge(sandboxId, providers, (id) => this.isLiveSandbox(id));
+    // A resumed VM can still be on an older image. Its local version is not the environment default.
+    const pins = this.state.getHub()?.agentPins;
+    if (this.config.provider?.type === "daytona" && pins) {
+      for (const row of merged as Array<{ instanceId?: string; version?: string; versionAdvisory?: { latestVersion?: string } }>) {
+        const id = row?.instanceId;
+        if (!managedAgent(id)) continue;
+        const version = pins[id];
+        if (version && version !== row.version) {
+          const latest = row.versionAdvisory?.latestVersion;
+          merged = updatedStatuses(merged, id, version, latest && Bun.semver.satisfies(latest, "*") ? latest : version);
+        }
+      }
+    }
+    return merged;
   }
 
   /** Feeds a booted VM's provider list to the session store (capture on `authenticated`). */
@@ -8208,12 +8230,81 @@ export class HubServer {
       .catch(() => {});
   }
 
+  private nextAgentCheck = 0;
+
+  private async refreshIdleAgents(): Promise<void> {
+    if (Date.now() < this.nextAgentCheck) return;
+    this.nextAgentCheck = Date.now() + 15 * 60_000;
+    await Promise.all((["claudeAgent", "opencode"] as const).map(async id => {
+      try {
+        const latest = await resolveAgentVersion(id);
+        const hub = this.state.getHub();
+        const providers = hub?.serverConfig?.providers;
+        if (!Array.isArray(providers)) return;
+        const row = providers.find(p => p?.instanceId === id && p.enabled);
+        const version = hub?.agentPins?.[id] ?? row?.version;
+        if (row && typeof version === "string" && Bun.semver.satisfies(version, "*")) {
+          this.applyProviderStatuses(updatedStatuses(providers, id, version, latest));
+        }
+      } catch {
+        // Keep the last known status when npm is unreachable.
+      }
+    }));
+  }
+
+  private agentBakeTimer?: ReturnType<typeof setTimeout>;
+
+  // Desktop sends one RPC per CLI. Share one rebuild and let a concurrent T3 update finish first.
+  private scheduleAgentBake(): void {
+    if (this.agentBakeTimer) clearTimeout(this.agentBakeTimer);
+    this.agentBakeTimer = setTimeout(() => {
+      this.agentBakeTimer = undefined;
+      this.selfUpdateQueue = this.selfUpdateQueue.then(async () => {
+        await this.waitForSelfUpdateProjectBakes();
+        const pins = JSON.stringify(this.state.getHub()?.agentPins);
+        if (!this.state.getHub()?.agentBakePending) return;
+        const projects = this.selfUpdateProjectTargets();
+        if (!projects.length || Object.values(this.state.getAllProjects(this.config)).some(p => p.snapshot === this.config.boat.baseSnapshot)) {
+          await this.lifecycle.bake("base");
+        }
+        for (const project of projects) await this.lifecycle.bake(project);
+        this.state.updateHub(h => {
+          if (JSON.stringify(h.agentPins) === pins) h.agentBakePending = false;
+        });
+      }).catch(err => console.error("[hub] provider bake failed, retaining boot-time installs", err));
+    }, 10000);
+  }
+
   /**
    * `server.updateProvider` is environment-wide in the Hub: the newest running VM answers the client,
    * while every other open VM receives the same provider update for its own runtime.
    */
   private async handleUpdateProvider(ws: ServerWebSocket<HubWsData>, reqId: string | number, payload: unknown): Promise<void> {
     const input = payload && typeof payload === "object" ? (payload as Record<string, unknown>) : {};
+    const id = input.provider;
+    if (this.config.provider?.type === "daytona" && managedAgent(id) && (input.instanceId === undefined || input.instanceId === id)) {
+      try {
+        const latest = await resolveAgentVersion(id);
+        const version = input.targetVersion && input.targetVersion !== latest
+          ? await resolveAgentVersion(id, input.targetVersion) : latest;
+        const providers = this.state.getHub()?.serverConfig?.providers;
+        if (!Array.isArray(providers) || !providers.some(p => p?.instanceId === id && p.enabled)) {
+          throw new Error("No enabled provider found in the Daytona configuration");
+        }
+        const updated = updatedStatuses(providers, id, version, latest);
+        this.state.updateHub(h => {
+          if (h.agentPins?.[id] !== version) h.agentBakePending = true;
+          h.agentPins = { ...h.agentPins, [id]: version };
+          h.serverConfig = { ...h.serverConfig, providers: updated };
+        });
+        if (this.state.getHub()?.agentBakePending) this.scheduleAgentBake();
+        this.broadcastProviderStatuses();
+        sendRpcExitSuccess(ws, reqId, { providers: updated });
+      } catch (err) {
+        sendRpcExitFail(ws, reqId, { _tag: "ServerProviderUpdateError", provider: id, reason: String(err) });
+      }
+      return;
+    }
     const bridges = this.openRunningBridges();
     if (bridges.length === 0) {
       sendRpcExitFail(ws, reqId, {

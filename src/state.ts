@@ -251,6 +251,8 @@ export interface HubStateRecord {
   projectTemplates: Record<string, HubProjectTemplate>;
   /** Written only after a whole self-update round succeeds, so a partial failure is retried. */
   selfUpdate: HubSelfUpdateRecord | null;
+  agentPins?: import("./daytona-updates.ts").AgentPins;
+  agentBakePending?: boolean;
   /**
    * The user's settings changes made through the Hub (`server.updateSettings`), replayed on every
    * VM after spawn, resume and reconnect. May hold credentials the user typed; never logged.
@@ -382,6 +384,8 @@ export class StateStore {
         lifecycleEvents: Array.isArray(prevHub?.lifecycleEvents) ? prevHub.lifecycleEvents : null,
         projectTemplates: prevHub?.projectTemplates ?? {},
         selfUpdate: prevHub?.selfUpdate ?? null,
+        agentPins: prevHub?.agentPins,
+        agentBakePending: prevHub?.agentBakePending,
         settingsOverlay: normalizeSettingsOverlay(prevHub?.settingsOverlay),
         ...(prevHub?.mcpOAuthSecret ? { mcpOAuthSecret: prevHub.mcpOAuthSecret } : {}),
         ...(prevHub?.threadLinkOrigins && Object.keys(prevHub.threadLinkOrigins).length > 0

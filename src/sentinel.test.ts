@@ -6642,6 +6642,38 @@ describe("Single-Environment Hub Multiplexer (1 env -> N parallel Boat VMs)", ()
       { instanceId: "antigravity", driver: "antigravity", enabled: true, installed: true },
     ];
 
+    test("Daytona registers agent updates while idle and advertises a server update without staging", async () => {
+      const vm = startFakeVmT3Server("vm-update-daytona");
+      cleanups.push(() => vm.server.stop(true));
+      const { cfg, handle, boat } = await startHubWithVm(vm, "t3-daytona-idle-", {
+        patchConfig: cfg => ({ ...cfg, provider: { type: "daytona", apiKey: "test" } as SentinelConfig["provider"] }),
+      });
+      handle.state.updateHub(h => { h.serverConfig = { providers: updatedProviders }; });
+      const client = await connectHubClient(handle, cfg);
+      const realFetch = globalThis.fetch;
+      globalThis.fetch = (async (input, init) => String(input).startsWith("https://registry.npmjs.org/")
+        ? Response.json({ name: "@anthropic-ai/claude-code", version: "2.1.346" })
+        : realFetch(input, init)) as typeof fetch;
+      try {
+        client.request("idle", "server.updateProvider", { provider: "claudeAgent" });
+        const frame = await client.waitForFrame(f => f._tag === "Exit" && f.requestId === "idle");
+        expect(frame.exit).toMatchObject({ _tag: "Success" });
+        expect(handle.state.getHub()?.agentPins).toEqual({ claudeAgent: "2.1.346" });
+        expect(handle.state.getHub()?.agentBakePending).toBe(true);
+        client.request("bad", "server.updateProvider", { provider: "claudeAgent", targetVersion: "1.2.3;exit" });
+        expect((await client.waitForFrame(f => f._tag === "Exit" && f.requestId === "bad")).exit).toMatchObject({ _tag: "Failure" });
+        client.request("config", "server.getConfig", {});
+        const config = await client.waitForFrame(f => f._tag === "Exit" && f.requestId === "config");
+        expect(config.exit).toMatchObject({ value: {
+          environment: { capabilities: { serverSelfUpdate: "boot-service", serverSelfUpdateProgress: true } },
+          providers: [{ version: "2.1.346", versionAdvisory: { status: "current" } }, updatedProviders[1]],
+        } });
+        expect(boat.created).toHaveLength(0);
+      } finally {
+        globalThis.fetch = realFetch;
+      }
+    });
+
     test("with no running VM returns a typed ServerProviderUpdateError", async () => {
       const vm = startFakeVmT3Server("vm-update-provider-idle");
       cleanups.push(() => vm.server.stop(true));

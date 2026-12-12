@@ -1,3 +1,4 @@
+import { agentInstallScript } from "./daytona-updates.ts";
 import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -1188,6 +1189,8 @@ export class LifecycleManager {
       }
 
       beginStep("verify");
+      const pins = this.state.getHub()?.agentPins;
+      if (this.config.provider?.type === "daytona" && pins) await execOk(agentInstallScript(pins), 180);
       const hubState = this.state.getHub();
       const useFastProjectBake =
         !isBase &&
@@ -1748,6 +1751,8 @@ export class LifecycleManager {
     if (supportsSnapshots && resolvedT3Version === "latest" && !this.config.t3.autoUpdateOnWake) {
       envVars.push(`T3_SKIP_LATEST_UPDATE=1`);
     }
+    const pins = this.state.getHub()?.agentPins;
+    if (this.config.provider?.type === "daytona" && pins) await this.boat.execOk(sandboxId, agentInstallScript(pins), 180);
     const bootAcpAgents = opts.installProviderRuntimes ? (this.config.t3.prepareAcpAgents ?? []) : [];
     const bootProviders = opts.installProviderRuntimes ? (this.config.t3.installProviders ?? []) : [];
     if (bootAcpAgents.length > 0) envVars.push(`T3_PREPARE_ACP_AGENTS=${shellQuote(bootAcpAgents.join(","))}`);
